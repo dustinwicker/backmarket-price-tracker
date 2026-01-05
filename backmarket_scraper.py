@@ -250,62 +250,90 @@ class BackMarketScraper:
             
             print(f"Extracted {len(base_products_map)} base products from DOM")
             
-            # Now extract all variants for each product by visiting product pages
-            # This ensures we get all combinations of condition, color, RAM, and storage
-            print(f"\n📦 Visiting {len(base_products_map)} product pages to extract all variants...")
+            # Extract all variants directly from the listing page (don't visit individual pages)
+            # This avoids Cloudflare blocking and is faster
+            print(f"\n📦 Extracting all variants from listing page...")
             
-            for i, (url_key, base_product) in enumerate(base_products_map.items(), 1):
-                try:
-                    print(f"\n[{i}/{len(base_products_map)}] Processing: {base_product.get('title', 'Unknown')[:60]}")
-                    
-                    # Visit the product page to get ALL combinations
-                    page_variants = self._extract_all_variants_from_product_page(base_product['url'], base_product)
-                    
-                    if page_variants and len(page_variants) > 1:
-                        # Remove duplicates based on condition + color + RAM + storage + price combination
-                        unique_variants = []
-                        seen = set()
-                        for variant in page_variants:
-                            key = (
-                                variant.get('condition'),
-                                variant.get('color'),
-                                variant.get('ram'),
-                                variant.get('storage'),
-                                variant.get('price')
-                            )
-                            if key not in seen:
-                                seen.add(key)
-                                unique_variants.append(variant)
+            # First, try to extract from page source JSON (most comprehensive)
+            try:
+                json_products = self._extract_from_page_source(page_source)
+                if json_products and len(json_products) > len(base_products_map):
+                    print(f"  ✓ Found {len(json_products)} products in page JSON")
+                    # Debug: show sample product structure
+                    if json_products:
+                        try:
+                            sample = json_products[0]
+                            if isinstance(sample, dict):
+                                print(f"  Sample JSON product keys: {list(sample.keys())[:10]}")
+                                print(f"  Sample title: {str(sample.get('title', sample.get('name', 'N/A')))[:60]}")
+                                print(f"  Sample URL: {str(sample.get('url', sample.get('href', 'N/A')))[:60]}")
+                        except Exception as e:
+                            print(f"  ⚠️  Error showing sample: {e}")
+                    # Filter out non-dict items
+                    valid_products = [p for p in json_products if isinstance(p, dict)]
+                    products.extend(valid_products)
+            except Exception as e:
+                print(f"  ⚠️  Error extracting from JSON: {e}")
+                import traceback
+                traceback.print_exc()
+            else:
+                # Extract variants by interacting with product cards on listing page
+                for i, (url_key, base_product) in enumerate(base_products_map.items(), 1):
+                    try:
+                        element = element_map.get(url_key)
+                        if not element:
+                            continue
+                            
+                        print(f"[{i}/{len(base_products_map)}] Processing: {base_product.get('title', 'Unknown')[:60]}")
                         
-                        products.extend(unique_variants)
-                        print(f"    ✓ Found {len(unique_variants)} unique combinations")
-                    elif page_variants:
-                        # Only one variant found, use it
-                        products.extend(page_variants)
-                        print(f"    ✓ Found 1 variant")
-                    else:
-                        # Fallback: use base product
+                        # Extract condition variants by clicking buttons on the card
+                        condition_variants = self._extract_condition_variants(element, base_product)
+                        
+                        if condition_variants:
+                            products.extend(condition_variants)
+                            print(f"    ✓ Found {len(condition_variants)} condition variants")
+                        else:
+                            # Try to extract from HTML context around this product
+                            variants_from_html = self._extract_conditions_from_html(page_source, base_product['url'], base_product)
+                            if variants_from_html and len(variants_from_html) > 1:
+                                products.extend(variants_from_html)
+                                print(f"    ✓ Found {len(variants_from_html)} variants from HTML context")
+                            else:
+                                # Fallback: use base product
+                                products.append(base_product)
+                                print(f"    ⚠️  No variants found, using base product")
+                                
+                    except Exception as e:
+                        print(f"    ❌ Error processing product: {e}")
                         products.append(base_product)
-                        print(f"    ⚠️  No variants found, using base product")
-                        
-                except Exception as e:
-                    print(f"    ❌ Error processing product: {e}")
-                    import traceback
-                    traceback.print_exc()
-                    products.append(base_product)
-                    continue
+                        continue
             
             # Filter for M1+ processors if requested
             if m1_plus_only:
                 m1_plus_keywords = ['M1', 'M2', 'M3', 'M4', 'M5', 'Apple Silicon']
                 original_count = len(products)
-                products = [
-                    p for p in products 
-                    if any(keyword in str(p.get('processor', '')).upper() 
-                           or keyword in str(p.get('title', '')).upper()
-                           or keyword in str(p.get('url', '')).upper()
-                           for keyword in m1_plus_keywords)
-                ]
+                filtered_products = []
+                for p in products:
+                    try:
+                        if not isinstance(p, dict):
+                            continue
+                        # Check multiple fields for M1+ indicators
+                        processor = str(p.get('processor', '') or '').upper()
+                        title = str(p.get('title', '') or '').upper()
+                        url = str(p.get('url', '') or '').upper()
+                        name = str(p.get('name', '') or '').upper()
+                        description = str(p.get('description', '') or '').upper()
+                        
+                        # Check if any M1+ keyword appears in any field
+                        if any(keyword in processor or keyword in title or keyword in url or 
+                               keyword in name or keyword in description
+                               for keyword in m1_plus_keywords):
+                            filtered_products.append(p)
+                    except Exception as e:
+                        # Skip products that cause errors
+                        continue
+                
+                products = filtered_products
                 if original_count != len(products):
                     print(f"  Filtered to {len(products)} M1+ MacBooks (removed {original_count - len(products)} Intel-based)")
             
@@ -817,18 +845,65 @@ class BackMarketScraper:
             print(f"    Visiting product page: {base_product.get('title', 'Unknown')[:50]}")
             
             # Navigate to product page
-            self.driver.get(product_url)
-            time.sleep(6)  # Wait for page to fully load
+            base_url = product_url.split('?')[0]  # Remove query params
+            self.driver.get(base_url)
+            time.sleep(8)  # Wait longer for page to fully load, especially for dynamic content
+            
+            # Wait for page to be interactive
+            try:
+                WebDriverWait(self.driver, 10).until(
+                    EC.presence_of_element_located((By.TAG_NAME, 'body'))
+                )
+            except:
+                pass
+            
+            # Scroll to ensure all content loads
+            self.driver.execute_script("window.scrollTo(0, document.body.scrollHeight/2);")
+            time.sleep(2)
+            self.driver.execute_script("window.scrollTo(0, 0);")
+            time.sleep(1)
             
             # Get page source for analysis
             page_source = self.driver.page_source
             page_text = self.driver.find_element(By.TAG_NAME, 'body').text
+            
+            # Debug: Save page source for inspection (first product only)
+            if not hasattr(self, '_debug_page_saved'):
+                try:
+                    with open('product_page_debug.html', 'w', encoding='utf-8') as f:
+                        f.write(page_source)
+                    print(f"      💾 Saved page source to product_page_debug.html for inspection")
+                    self._debug_page_saved = True
+                except:
+                    pass
             
             # Strategy 1: Look for condition, color, RAM, and storage selectors/buttons
             # Try to find all available combinations by interacting with the page
             
             # Find condition buttons/tabs - try multiple strategies
             condition_elements = []
+            
+            # Strategy 0: Try to find any clickable elements that might be condition selectors
+            # Look for common patterns in BackMarket's UI
+            try:
+                # Try finding tabs or buttons with condition-like text
+                all_clickables = self.driver.find_elements(By.CSS_SELECTOR, 'button, [role="button"], [class*="tab"], [class*="option"], [class*="selector"]')
+                for elem in all_clickables:
+                    try:
+                        elem_text = elem.text.strip()
+                        elem_aria = elem.get_attribute('aria-label') or ''
+                        elem_class = elem.get_attribute('class') or ''
+                        for condition in condition_keywords:
+                            if (condition.lower() in elem_text.lower() or 
+                                condition.lower() in elem_aria.lower() or
+                                condition.lower() in elem_class.lower()):
+                                if elem.is_displayed() and elem.is_enabled():
+                                    if not any(ce[0] == condition for ce in condition_elements):
+                                        condition_elements.append((condition, elem))
+                    except:
+                        continue
+            except:
+                pass
             
             # Strategy 1: Try XPath selectors
             for condition in condition_keywords:
@@ -866,29 +941,110 @@ class BackMarketScraper:
                     css_selectors = [
                         'button[class*="condition"]',
                         'button[class*="grade"]',
+                        'button[class*="quality"]',
                         '[data-qa*="condition"]',
                         '[data-qa*="grade"]',
+                        '[data-testid*="condition"]',
+                        '[data-testid*="grade"]',
                         '[role="button"][class*="condition"]',
+                        '[role="tab"][class*="condition"]',
+                        'div[class*="condition"][role="button"]',
+                        'div[class*="grade"][role="button"]',
+                        '[class*="variant"][class*="condition"]',
+                        '[class*="option"][class*="condition"]',
                     ]
                     for css_sel in css_selectors:
                         try:
                             buttons = self.driver.find_elements(By.CSS_SELECTOR, css_sel)
                             for btn in buttons:
-                                btn_text = btn.text.strip()
-                                btn_aria = btn.get_attribute('aria-label') or ''
-                                for condition in condition_keywords:
-                                    if (condition.lower() in btn_text.lower() or condition.lower() in btn_aria.lower()) and (btn_text or btn_aria):
-                                        if not any(ce[0] == condition for ce in condition_elements):
-                                            condition_elements.append((condition, btn))
+                                try:
+                                    if not btn.is_displayed():
+                                        continue
+                                    btn_text = btn.text.strip()
+                                    btn_aria = btn.get_attribute('aria-label') or ''
+                                    btn_data = btn.get_attribute('data-qa') or btn.get_attribute('data-testid') or ''
+                                    for condition in condition_keywords:
+                                        if (condition.lower() in btn_text.lower() or 
+                                            condition.lower() in btn_aria.lower() or
+                                            condition.lower() in btn_data.lower()):
+                                            if not any(ce[0] == condition for ce in condition_elements):
+                                                condition_elements.append((condition, btn))
+                                except:
+                                    continue
                         except:
                             continue
                 except:
                     pass
             
-            # Find color buttons/selectors
+            # Strategy 3: Look for condition text in the page and find nearby clickable elements
+            if not condition_elements:
+                try:
+                    # Find all condition mentions in the page
+                    for condition in condition_keywords:
+                        if condition.lower() in page_text.lower():
+                            # Try to find elements near condition text using JavaScript
+                            try:
+                                # Find elements containing condition text
+                                js_script = f"""
+                                var elements = document.querySelectorAll('*');
+                                var results = [];
+                                for (var i = 0; i < elements.length; i++) {{
+                                    var text = elements[i].textContent || elements[i].innerText || '';
+                                    if (text.toLowerCase().includes('{condition.lower()}') && 
+                                        (elements[i].tagName === 'BUTTON' || 
+                                         elements[i].getAttribute('role') === 'button' ||
+                                         elements[i].onclick ||
+                                         elements[i].classList.contains('clickable'))) {{
+                                        results.push(elements[i]);
+                                    }}
+                                }}
+                                return results;
+                                """
+                                elements = self.driver.execute_script(js_script)
+                                for elem in elements[:5]:  # Limit to first 5 matches
+                                    try:
+                                        web_elem = self.driver.find_element(By.XPATH, f"//*[contains(text(), '{condition}')]")
+                                        # Find parent button or clickable element
+                                        parent = web_elem.find_element(By.XPATH, "./ancestor::button | ./ancestor::*[@role='button'] | ./ancestor::*[contains(@class, 'clickable')]")
+                                        if parent and parent.is_displayed():
+                                            if not any(ce[0] == condition for ce in condition_elements):
+                                                condition_elements.append((condition, parent))
+                                    except:
+                                        continue
+                            except:
+                                pass
+                except:
+                    pass
+            
+            # Find color buttons/selectors - try multiple strategies
             color_elements = []
             # Also check for "Space Black" which the user mentioned
-            color_keywords_extended = color_keywords + ['Space Black', 'Space Black']
+            color_keywords_extended = color_keywords + ['Space Black']
+            
+            # Strategy 0: Find any clickable elements that might be color selectors
+            try:
+                all_clickables = self.driver.find_elements(By.CSS_SELECTOR, 
+                    'button, [role="button"], [class*="swatch"], [class*="color"], [class*="variant"]')
+                for elem in all_clickables:
+                    try:
+                        elem_text = elem.text.strip()
+                        elem_aria = elem.get_attribute('aria-label') or ''
+                        elem_class = elem.get_attribute('class') or ''
+                        elem_title = elem.get_attribute('title') or ''
+                        for color in color_keywords_extended:
+                            if (color.lower() in elem_text.lower() or 
+                                color.lower() in elem_aria.lower() or
+                                color.lower() in elem_class.lower() or
+                                color.lower() in elem_title.lower()):
+                                if elem.is_displayed() and elem.is_enabled():
+                                    if not any(ce[0] == color for ce in color_elements):
+                                        color_elements.append((color, elem))
+                    except:
+                        continue
+            except:
+                pass
+            
+            # Strategy 1: Try XPath selectors
             for color in color_keywords_extended:
                 try:
                     selectors = [
@@ -1888,22 +2044,62 @@ class BackMarketScraper:
         
         return products
     
-    def _find_products_in_json(self, data, products=None):
+    def _find_products_in_json(self, data, products=None, depth=0):
         """Recursively search JSON for product data."""
         if products is None:
             products = []
         
+        # Limit recursion depth to avoid infinite loops
+        if depth > 10:
+            return products
+        
+        # Skip primitive types
+        if not isinstance(data, (dict, list)):
+            return products
+        
         if isinstance(data, dict):
-            # Look for product-like keys
-            if any(key in data for key in ['title', 'name', 'price', 'product']):
-                if 'price' in data or 'title' in data or 'name' in data:
-                    products.append(data)
+            # Look for product-like structures
+            # Check if this looks like a product object
+            has_product_keys = any(key in data for key in ['title', 'name', 'price', 'product', 'url', 'href', 'id'])
+            has_specs = any(key in data for key in ['processor', 'ram', 'storage', 'screen', 'condition'])
             
+            if has_product_keys or has_specs:
+                # Try to normalize the product structure
+                product = {}
+                
+                # Map common field names - handle None values
+                def safe_get(*keys):
+                    for key in keys:
+                        val = data.get(key)
+                        if val is not None and val != '':
+                            return str(val) if not isinstance(val, (int, float)) else val
+                    return ''
+                
+                product['title'] = safe_get('title', 'name', 'productName') or ''
+                price_val = data.get('price') or data.get('amount') or data.get('priceAmount')
+                if price_val is not None:
+                    product['price'] = float(price_val) if isinstance(price_val, (int, float, str)) else self._parse_price(str(price_val))
+                product['url'] = safe_get('url', 'href', 'link') or ''
+                product['condition'] = safe_get('condition', 'grade', 'quality') or ''
+                product['processor'] = safe_get('processor', 'cpu', 'chip') or ''
+                product['ram'] = safe_get('ram', 'memory') or ''
+                product['storage'] = safe_get('storage', 'ssd', 'disk') or ''
+                product['color'] = safe_get('color', 'colour') or ''
+                product['screen_size'] = safe_get('screenSize', 'screen', 'display') or ''
+                product['year'] = safe_get('year', 'modelYear') or ''
+                
+                # Only add if it has at least a title or URL
+                if product.get('title') or product.get('url'):
+                    products.append(product)
+            
+            # Continue searching nested structures
             for value in data.values():
-                self._find_products_in_json(value, products)
+                if isinstance(value, (dict, list)):
+                    self._find_products_in_json(value, products, depth + 1)
         elif isinstance(data, list):
             for item in data:
-                self._find_products_in_json(item, products)
+                if isinstance(item, (dict, list)):
+                    self._find_products_in_json(item, products, depth + 1)
         
         return products
     
